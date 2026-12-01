@@ -402,5 +402,35 @@ class TestBridgeHardening(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(other["session_id"], "other-id")
 
 
+class TestHermesCLIArguments(unittest.TestCase):
+    def test_literal_query_with_profile_and_toolsets(self):
+        from types import SimpleNamespace
+
+        utterance = '--help & say "hello"'
+        with patch.multiple(hb, HERMES_BIN="hermes", HERMES_PROFILE="pilot-2",
+                            HERMES_TOOLSETS="memory,vision"), patch.object(
+            hb.subprocess, "run", return_value=SimpleNamespace(
+                stdout="Synthetic reply", stderr="session_id: isolated-fixture"
+            )
+        ) as fake_run:
+            self.assertEqual(hb.ask_hermes(utterance, "test image.jpg", "prior-session"),
+                             ("Synthetic reply", "isolated-fixture"))
+        self.assertEqual(fake_run.call_args.args[0], ["hermes", "--profile", "pilot-2",
+            "chat", "--query=" + utterance, "-Q", "--cli", "--toolsets", "memory,vision",
+            "--image", "test image.jpg", "--resume=prior-session"])
+        self.assertFalse(fake_run.call_args.kwargs["shell"])
+
+    def test_empty_settings_keep_defaults(self):
+        with patch.multiple(hb, HERMES_BIN="hermes", HERMES_PROFILE="", HERMES_TOOLSETS=""):
+            self.assertEqual(hb.build_hermes_command("hello", None, None),
+                             ["hermes", "chat", "--query=hello", "-Q", "--cli"])
+
+    def test_invalid_option_tokens_rejected(self):
+        for profile, toolsets in [("--help", ""), ("a b", ""), ("pilot", "memory,"),
+                                  ("pilot", "memory,--help"), ("pilot", "memory vision")]:
+            with self.subTest(profile=profile, toolsets=toolsets), self.assertRaises(ValueError):
+                hb.validate_hermes_cli_options(profile, toolsets)
+
+
 if __name__ == "__main__":
     unittest.main()

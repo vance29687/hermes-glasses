@@ -45,6 +45,10 @@ HERMES_BIN = os.environ.get(
     os.path.expanduser("~/.hermes/hermes-agent/venv/bin/hermes"),
 )
 
+HERMES_PROFILE = os.environ.get("HERMES_BRIDGE_PROFILE", "")
+HERMES_TOOLSETS = os.environ.get("HERMES_BRIDGE_TOOLSETS", "")
+CLI_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
 # Required authorization, presented in the WebSocket upgrade header only.
 AUTH_TOKEN = os.environ.get("HERMES_BRIDGE_TOKEN", "")
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,128}")
@@ -450,6 +454,32 @@ def extract_hermes_reply(raw: str) -> str | None:
     return reply or None
 
 
+def validate_hermes_cli_options(profile: str, toolsets: str) -> None:
+    if profile and CLI_NAME.fullmatch(profile) is None:
+        raise ValueError("Invalid HERMES_BRIDGE_PROFILE; use one profile name.")
+    if toolsets and (len(toolsets) > 256 or any(
+        CLI_NAME.fullmatch(name) is None for name in toolsets.split(",")
+    )):
+        raise ValueError("Invalid HERMES_BRIDGE_TOOLSETS; use comma-separated toolset names.")
+
+
+def build_hermes_command(text: str, image_path: str | None, resume: str | None) -> list[str]:
+    validate_hermes_cli_options(HERMES_PROFILE, HERMES_TOOLSETS)
+    if os.name == "nt" and os.path.splitext(HERMES_BIN)[1].lower() in {".bat", ".cmd"}:
+        raise ValueError("Use a native Hermes executable, not a Windows batch file.")
+    cmd = [HERMES_BIN]
+    if HERMES_PROFILE:
+        cmd.extend(["--profile", HERMES_PROFILE])
+    cmd.extend(["chat", "--query=" + text, "-Q", "--cli"])
+    if HERMES_TOOLSETS:
+        cmd.extend(["--toolsets", HERMES_TOOLSETS])
+    if image_path:
+        cmd.extend(["--image", image_path])
+    if resume:
+        cmd.append("--resume=" + resume)
+    return cmd
+
+
 def ask_hermes(
     text: str,
     image_path: str | None = None,
@@ -460,17 +490,14 @@ def ask_hermes(
     Returns (reply, session_id). session_id enables conversation memory
     via --resume on the next query; either value may be None.
     """
-    cmd = [HERMES_BIN, "chat", "-q", text, "-Q", "--cli"]
-    if image_path:
-        cmd += ["--image", image_path]
-    if resume:
-        cmd += ["--resume", resume]
     try:
+        cmd = build_hermes_command(text, image_path, resume)
         result = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
             timeout=120 if image_path else 60,
+            shell=False,
             env={**{k: v for k, v in os.environ.items() if k != "HERMES_BRIDGE_TOKEN"},
                  "HERMES_NO_COLOR": "1"},
         )
@@ -795,6 +822,11 @@ def validate_listener(host: str, token: str):
 
 async def main():
     validate_listener(HOST, AUTH_TOKEN)
+    if _canon_brain(BRAIN) == "hermes":
+        try:
+            validate_hermes_cli_options(HERMES_PROFILE, HERMES_TOOLSETS)
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
     print(f"[Bridge] Listening on loopback port {PORT}; use a private WSS endpoint for iPhone access.")
     try:
         from websockets.asyncio.server import serve
