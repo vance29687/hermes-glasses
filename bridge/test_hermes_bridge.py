@@ -3,6 +3,7 @@ import base64
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import hermes_bridge as hb
 from hermes_bridge import (
@@ -122,13 +123,9 @@ class TestProcessQuery(unittest.TestCase):
         # around the fake ask_hermes (KeyError, or a real HTTP call).
         orig_brain = hb.BRAIN
         hb.BRAIN = "hermes"
-        orig_session_file = hb.SESSION_FILE
-        tmp = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
-        tmp.close()
-        os.unlink(tmp.name)  # start with no stored session
-        hb.SESSION_FILE = tmp.name
+        state = {"last_photo_at": 0.0}
         if stored_session:
-            hb.store_session(stored_session)
+            state["session_id"] = stored_session
         calls = {}
 
         def fake_ask(query, image_path=None, resume=None):
@@ -140,16 +137,11 @@ class TestProcessQuery(unittest.TestCase):
         hb.ask_hermes = fake_ask
         hb.synthesize_speech = lambda t: fake_tts
         try:
-            asyncio.run(hb.process_query(ws, text))
+            asyncio.run(hb.process_query(ws, text, state))
         finally:
             hb.ask_hermes, hb.synthesize_speech = orig_ask, orig_tts
             hb.BRIDGE_TTS = orig_bridge_tts
             hb.BRAIN = orig_brain
-            try:
-                os.unlink(tmp.name)
-            except OSError:
-                pass
-            hb.SESSION_FILE = orig_session_file
         return calls
 
     def test_default_no_bridge_tts(self):
@@ -368,6 +360,46 @@ class ProviderRequestTests(unittest.TestCase):
         url, _, _ = build_provider_request(
             "claude", "claude-opus-4-8", "https://api.anthropic.com", "k", "hi", None)
         self.assertTrue(url.endswith("/v1/messages"))
+
+
+
+class TestBridgeHardening(unittest.IsolatedAsyncioTestCase):
+    # Fixture only: no real listener, credentials, or provider calls.
+    token = "test_fixture_only_not_a_production_token"
+
+    def test_listener_requires_loopback_and_token(self):
+        for host, token in [("0.0.0.0", self.token), ("127.0.0.1", ""), ("127.0.0.1", "short")]:
+            with self.assertRaises(SystemExit):
+                hb.validate_listener(host, token)
+        hb.validate_listener("127.0.0.1", self.token)
+
+    def test_authorization_exact_endpoint_and_bearer(self):
+        from websockets.datastructures import Headers
+        valid = Headers([("Authorization", "Bearer " + self.token)])
+        duplicate = Headers([("Authorization", "Bearer " + self.token)] * 2)
+        with patch.object(hb, "AUTH_TOKEN", self.token):
+            self.assertTrue(hb.is_authorized(valid, "/voice"))
+            self.assertFalse(hb.is_authorized(valid, "/voice?token=" + self.token))
+            self.assertFalse(hb.is_authorized(Headers(), "/voice"))
+            self.assertFalse(hb.is_authorized(duplicate, "/voice"))
+            self.assertFalse(hb.is_authorized({"Authorization": "Bearer " + "x" * 40}, "/voice"))
+        with patch.object(hb, "AUTH_TOKEN", ""):
+            self.assertFalse(hb.is_authorized(valid, "/voice"))
+
+    async def test_sessions_do_not_cross_connections_or_auto_replay(self):
+        first = {"last_photo_at": 0.0}
+        other = {"last_photo_at": 0.0}
+        with patch.object(hb, "BRAIN", "hermes"), patch.object(hb, "BRIDGE_TTS", False):
+            with patch.object(hb, "ask_hermes", side_effect=[
+                ("one", "first-id"), ("two", "other-id"), (None, None),
+            ]) as ask, patch.object(hb, "synthesize_speech") as tts:
+                await hb.process_query(FakeWebSocket([]), "hello", first, True)
+                await hb.process_query(FakeWebSocket([]), "hello", other, True)
+                await hb.process_query(FakeWebSocket([]), "hello again", first, True)
+                self.assertEqual([c.args[2] for c in ask.call_args_list], [None, None, "first-id"])
+                tts.assert_not_called()
+        self.assertEqual(first["session_id"], "first-id")
+        self.assertEqual(other["session_id"], "other-id")
 
 
 if __name__ == "__main__":

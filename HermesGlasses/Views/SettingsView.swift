@@ -805,6 +805,8 @@ private struct AssistantPage: View {
     @Binding var endpoint: String
     @Binding var providerKey: String
 
+    @State private var bridgeToken = ""
+    @State private var bridgeTokenNote = ""
     @State private var showSavePreset: Bool = false
     @State private var presetName: String = ""
     @State private var presetsVersion: Int = 0  // bump to refresh list
@@ -982,7 +984,7 @@ private struct AssistantPage: View {
     private var bridgeSection: some View {
         HermesSection(
             header: "Bridge connection",
-            footer: "Bridge endpoint used in Bridge mode. Tap a preset to select it."
+            footer: "Use a private wss:// URL ending in /voice. The bridge token is saved only in this iPhone’s Keychain."
         ) {
             ForEach(hermesVM.endpointPresets, id: \.name) { preset in
                 Button {
@@ -1021,10 +1023,33 @@ private struct AssistantPage: View {
             .id(presetsVersion)
 
             fieldRow(title: "WebSocket URL") {
-                TextField("ws://…", text: $endpoint)
+                TextField("wss://…/voice", text: $endpoint)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .font(.system(size: 15, design: .monospaced))
+            }
+
+            HermesDivider()
+
+            fieldRow(title: "Bridge access token") {
+                SecureField("Bridge token (not your AI key)", text: $bridgeToken)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+            }
+
+            Button("Save bridge token") {
+                let saved = HermesAPIClient.saveBridgeToken(bridgeToken, for: endpoint)
+                bridgeTokenNote = saved ? "Token saved in Keychain." : "Check the secure URL and bridge token."
+                if saved { bridgeToken = "" }
+            }
+            .disabled(bridgeToken.isEmpty)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+
+            if !bridgeTokenNote.isEmpty {
+                Text(bridgeTokenNote)
+                    .font(.footnote)
+                    .padding(.horizontal, 16)
             }
 
             HermesDivider()

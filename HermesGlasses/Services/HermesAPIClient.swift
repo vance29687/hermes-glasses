@@ -8,9 +8,10 @@
 
 import Foundation
 import os
+import Security
 
 /// WebSocket-based client for Hermes Agent voice API
-final class HermesAPIClient: NSObject {
+final class HermesAPIClient: NSObject, URLSessionTaskDelegate {
     // MARK: - Callbacks
 
     var onTranscript: ((String) -> Void)?
@@ -49,38 +50,99 @@ final class HermesAPIClient: NSObject {
         super.init()
     }
 
+    private static func bridgeURL(_ endpoint: String) -> URL? {
+        guard let parts = URLComponents(string: endpoint.trimmingCharacters(in: .whitespacesAndNewlines)),
+              parts.scheme?.lowercased() == "wss", let host = parts.host, !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              parts.percentEncodedPath == "/voice" else { return nil }
+        return parts.url
+    }
+
+    private static func credentialQuery(for url: URL) -> [String: Any] {
+        let authority = "\(url.host?.lowercased() ?? ""):\(url.port ?? 443)"
+        return [kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "HermesGlasses.WearableBridge",
+                kSecAttrAccount as String: authority]
+    }
+
+    static func saveBridgeToken(_ raw: String, for endpoint: String) -> Bool {
+        guard let url = bridgeURL(endpoint) else { return false }
+        let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+        guard (32...128).contains(token.utf8.count),
+              token.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return false }
+        let query = credentialQuery(for: url)
+        let data = Data(token.utf8)
+        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecSuccess { return true }
+        guard status == errSecItemNotFound else { return false }
+        var item = query
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+    }
+
+    private static func bridgeToken(for url: URL) -> String? {
+        var query = credentialQuery(for: url)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    // Never forward credentials to a redirect target.
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
     // MARK: - Public API
 
     /// Connect to the Hermes bridge and wait for its welcome message.
     /// Returns true once the bridge has confirmed the connection.
     @discardableResult
     func connect() async -> Bool {
-        guard let url = URL(string: endpoint) else {
-            await reportError("Invalid Hermes endpoint URL: \(endpoint)")
+        guard let url = Self.bridgeURL(endpoint) else {
+            await reportError("Use a private secure bridge URL ending in /voice (wss://).")
             return false
         }
-
-        let config = URLSessionConfiguration.default
+        guard let token = Self.bridgeToken(for: url) else {
+            await reportError("Save this bridge’s access token in Assistant settings.")
+            return false
+        }
+        let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 10
-        let urlSession = URLSession(configuration: config)
+        let urlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         session = urlSession
 
-        let ws = urlSession.webSocketTask(with: url)
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let ws = urlSession.webSocketTask(with: request)
         webSocket = ws
         ws.resume()
 
         do {
             // The bridge sends {"type":"welcome"} immediately on connect
             let first = try await ws.receive()
+            guard case let .string(rawWelcome) = first,
+                  let message = try JSONSerialization.jsonObject(with: Data(rawWelcome.utf8)) as? [String: Any],
+                  message["type"] as? String == "welcome" else {
+                await reportError("The bridge did not authenticate this connection.")
+                disconnect()
+                return false
+            }
             setConnected(true)
-            await handleMessage(first)
 
             receiveTask = Task { [weak self] in
                 await self?.receiveLoop()
             }
             return true
         } catch {
-            await reportError("Failed to connect to Hermes: \(error.localizedDescription)")
+            await reportError("Could not connect to the private Hermes bridge.")
             disconnect()
             return false
         }

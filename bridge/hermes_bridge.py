@@ -18,11 +18,11 @@ import asyncio
 import base64
 import datetime
 import hmac
+from http import HTTPStatus
 import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -30,7 +30,6 @@ import time
 import wave
 import urllib.error
 import urllib.request
-from urllib.parse import parse_qs, urlparse
 
 try:
     import websockets
@@ -39,18 +38,19 @@ except ImportError:
     sys.exit(1)
 
 # ── Configuration ──────────────────────────────────────────────────────────
-HOST = os.environ.get("HERMES_BRIDGE_HOST", "0.0.0.0")
+HOST = os.environ.get("HERMES_BRIDGE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("HERMES_BRIDGE_PORT", "8765"))
 HERMES_BIN = os.environ.get(
     "HERMES_BIN",
     os.path.expanduser("~/.hermes/hermes-agent/venv/bin/hermes"),
 )
 
-# Shared-secret auth. When set (HERMES_BRIDGE_TOKEN env), clients must
-# connect with ws://host:8765/voice?token=<value>. REQUIRED on any bridge
-# reachable from the internet - hermes has tool access, so an open bridge
-# is remote code execution for anyone who finds the port.
+# Required authorization, presented in the WebSocket upgrade header only.
 AUTH_TOKEN = os.environ.get("HERMES_BRIDGE_TOKEN", "")
+TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,128}")
+MAX_QUERY_CHARS = 4096
+MAX_JPEG_BYTES = 6 * 1024 * 1024
+MIN_QUERY_INTERVAL = 1.0
 
 # Bridge-side TTS (edge-tts/say → PCM streaming). Default OFF: the app
 # speaks replies on-device with AVSpeechSynthesizer. Set HERMES_BRIDGE_TTS=1
@@ -471,7 +471,8 @@ def ask_hermes(
             capture_output=True,
             text=True,
             timeout=120 if image_path else 60,
-            env={**os.environ, "HERMES_NO_COLOR": "1"},
+            env={**{k: v for k, v in os.environ.items() if k != "HERMES_BRIDGE_TOKEN"},
+                 "HERMES_NO_COLOR": "1"},
         )
         session_id = extract_session_id(result.stderr)
         output = result.stdout.strip()
@@ -484,17 +485,13 @@ def ask_hermes(
             return output, session_id
         if result.stderr.strip():
             # No reply on stdout - return the error text sans session line
-            err = "\n".join(
-                line for line in result.stderr.strip().splitlines()
-                if not line.startswith("session_id:")
-            ).strip()
-            return (err or None), session_id
+            return "Hermes could not complete that request.", session_id
         return None, session_id
     except subprocess.TimeoutExpired:
         return "Sorry, Hermes took too long to respond.", None
     except Exception as e:
-        print(f"[Hermes] Error: {e}")
-        return f"Error: {e}", None
+        print(f"[Hermes] Request failed: {type(e).__name__}")
+        return "Hermes could not complete that request.", None
 
 
 # ── Text-to-Speech ─────────────────────────────────────────────────────────
@@ -600,23 +597,24 @@ async def await_photo(websocket, timeout: float = 25.0) -> bytes | None:
         try:
             data = json.loads(message)
         except (json.JSONDecodeError, ValueError) as e:
-            print(f"[Bridge] Malformed JSON while awaiting photo, ignored: {e}")
+            print("[Bridge] Invalid photo response ignored")
             continue
         if not isinstance(data, dict):
-            print(f"[Bridge] Non-object JSON while awaiting photo, ignored: {data!r}")
+            print("[Bridge] Non-object photo response ignored")
             continue
         msg_type = data.get("type")
         if msg_type == "photo":
             try:
-                return base64.b64decode(data.get("data", ""))
+                photo = base64.b64decode(data.get("data", ""), validate=True)
+                if len(photo) > MAX_JPEG_BYTES or not photo.startswith(b"\xff\xd8\xff"):
+                    return None
+                return photo
             except Exception as e:
-                print(f"[Bridge] Bad photo payload: {e}")
+                print("[Bridge] Invalid photo payload")
                 return None
         if msg_type == "photo_error":
-            print(f"[Bridge] Photo error from app: {data.get('message')}")
+            print("[Bridge] Photo capture unavailable")
             return None
-        if msg_type == "debug":
-            print(f"[App] {data.get('msg')}")
         # any other message type: keep waiting
 
 
@@ -625,11 +623,11 @@ async def process_query(websocket, text: str, conn_state: dict | None = None,
     """Answer a text query: photo capture if visual, Hermes, TTS reply.
 
     The app transcribes on-device and sends {"type":"query"} text.
-    conn_state carries per-connection context: {"last_photo_at": float}.
+    conn_state carries per-connection photo timing and Hermes session state.
     want_tts: app's per-query choice of bridge TTS; None falls back to the
     HERMES_BRIDGE_TTS env default.
     """
-    bridge_tts = BRIDGE_TTS if want_tts is None else bool(want_tts)
+    bridge_tts = BRIDGE_TTS and (want_tts is None or want_tts is True)
     if conn_state is None:
         conn_state = {"last_photo_at": 0.0}
 
@@ -662,30 +660,23 @@ async def process_query(websocket, text: str, conn_state: dict | None = None,
             img_tmp.write(photo)
             img_tmp.close()
             image_path = img_tmp.name
-        resume = load_session()
+        resume = conn_state.get("session_id")
         if not resume:
             # Fresh conversation: teach Hermes it is a glasses voice assistant
             query_text = VOICE_PERSONA + query_text
-        print(f"[Bridge] Asking Hermes... (session: {resume or 'new'})")
+        print("[Bridge] Asking Hermes")
         try:
             response, session_id = await asyncio.to_thread(
                 ask_hermes, query_text, image_path, resume
             )
-            if resume and not response:
-                # Stored session may have been pruned - retry fresh once
-                print("[Bridge] Resume failed - retrying with a fresh session")
-                clear_session()
-                response, session_id = await asyncio.to_thread(
-                    ask_hermes, VOICE_PERSONA + query_text, image_path, None
-                )
+            # Do not replay an agent turn automatically: tools may have run.
             if session_id:
-                store_session(session_id)
+                conn_state["session_id"] = session_id
         finally:
             if image_path:
                 os.unlink(image_path)
     response_text = response or "I'm not sure what to say."
 
-    print(f"[Bridge] Hermes: {response_text[:100]}...")
 
     # "tts": whether PCM audio follows. False → the app speaks the text
     # itself with on-device synthesis.
@@ -712,21 +703,26 @@ async def process_query(websocket, text: str, conn_state: dict | None = None,
     print("[Bridge] Response complete.")
 
 
-def is_authorized(websocket) -> bool:
-    """When AUTH_TOKEN is set, require ?token=<AUTH_TOKEN> in the WS path."""
-    if not AUTH_TOKEN:
-        return True
+def is_authorized(headers, path: str) -> bool:
+    """Fail closed and accept only a bearer credential on the exact endpoint."""
+    if path != "/voice" or TOKEN_PATTERN.fullmatch(AUTH_TOKEN) is None:
+        return False
     try:
-        path = websocket.request.path if websocket.request else ""
-        query = parse_qs(urlparse(path).query)
-        return hmac.compare_digest(query.get("token", [""])[0], AUTH_TOKEN)
+        value = headers.get("Authorization", "")
+        return hmac.compare_digest(value.encode("utf-8"), ("Bearer " + AUTH_TOKEN).encode("ascii"))
+    except (TypeError, ValueError, LookupError):
+        return False
     except Exception:
+        # websockets.Headers raises a specific exception for duplicate values.
         return False
 
 
-async def handle_connection(websocket):
+async def handle_connection(websocket, legacy_path=None):
     """Handle a single glasses connection."""
-    if not is_authorized(websocket):
+    request = getattr(websocket, "request", None)
+    path = request.path if request is not None else (legacy_path or getattr(websocket, "path", None))
+    headers = request.headers if request is not None else getattr(websocket, "request_headers", {})
+    if not is_authorized(headers, path):
         print(f"[Bridge] REJECTED unauthorized connection from "
               f"{websocket.remote_address}")
         await websocket.close(code=4401, reason="unauthorized")
@@ -749,36 +745,35 @@ async def handle_connection(websocket):
             try:
                 data = json.loads(message)
             except (json.JSONDecodeError, ValueError) as e:
-                print(f"[Bridge] Malformed JSON frame ignored: {e}")
+                print("[Bridge] Malformed JSON frame ignored")
                 continue
             if not isinstance(data, dict):
-                print(f"[Bridge] Non-object JSON frame ignored: {data!r}")
+                print("[Bridge] Non-object JSON frame ignored")
                 continue
             msg_type = data.get("type")
 
             if msg_type == "query":
                 # App transcribed on-device and sends text directly
-                text = (data.get("text") or "").strip()
-                if text:
-                    print(f"[Bridge] Query: {text}")
-                    await process_query(websocket, text, conn_state,
-                                        data.get("tts"))
+                raw_text = data.get("text")
+                text = raw_text.strip() if isinstance(raw_text, str) else ""
+                now = time.monotonic()
+                error = None
+                if not text or len(text) > MAX_QUERY_CHARS:
+                    error = "Invalid query length."
+                elif "last_query_at" in conn_state and now - conn_state["last_query_at"] < MIN_QUERY_INTERVAL:
+                    error = "Please wait before starting another query."
+                if error:
+                    await websocket.send(json.dumps({"type": "error", "message": error}))
                 else:
-                    await websocket.send(json.dumps({
-                        "type": "error",
-                        "message": "Empty query."
-                    }))
+                    conn_state["last_query_at"] = now
+                    await process_query(websocket, text, conn_state, data.get("tts"))
 
             elif msg_type == "new_session":
                 # Forget the conversation; next query starts fresh
-                clear_session()
-                clear_claude_history()
+                conn_state.pop("session_id", None)
                 conn_state["last_photo_at"] = 0.0
                 print("[Bridge] Conversation reset by app")
                 await websocket.send(json.dumps({"type": "session_reset"}))
-
-            elif msg_type == "debug":
-                print(f"[App] {data.get('msg')}")
 
             elif msg_type == "ping":
                 await websocket.send(json.dumps({"type": "pong"}))
@@ -786,50 +781,38 @@ async def handle_connection(websocket):
     except websockets.exceptions.ConnectionClosed:
         print("[Bridge] Glasses disconnected")
     except Exception as e:
-        print(f"[Bridge] Error: {e}")
+        print(f"[Bridge] Connection failed: {type(e).__name__}")
     finally:
         print("[Bridge] Connection closed")
 
 
-def local_ip() -> str:
-    """Best-effort LAN IP for the connection hint."""
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except OSError:
-        return "<your-mac-ip>"
+def validate_listener(host: str, token: str):
+    if host != "127.0.0.1":
+        raise SystemExit("The bridge must bind to 127.0.0.1; use a private WSS proxy for iPhone access.")
+    if TOKEN_PATTERN.fullmatch(token) is None:
+        raise SystemExit("Set a random HERMES_BRIDGE_TOKEN (32–128 URL-safe characters) before startup.")
 
 
 async def main():
-    if not AUTH_TOKEN:
-        print(f"""
-!!! WARNING: no HERMES_BRIDGE_TOKEN set - this bridge is UNAUTHENTICATED.
-!!! It is listening on ws://{HOST}:{PORT}/voice - anyone who can reach
-!!! that address on the network can drive the agent (tool access
-!!! included) with no credentials. Set HERMES_BRIDGE_TOKEN before
-!!! exposing this beyond localhost.
-""")
-    print(f"""
-╔══════════════════════════════════════════════════════════╗
-║              Hermes Glasses Bridge Server                ║
-║                                                          ║
-║  Listening on ws://{HOST}:{PORT}/voice                       ║
-║  STT: on the phone - the app sends text queries          ║
-║  Brain: {BRAIN} {f"({CLAUDE_MODEL})" if _canon_brain(BRAIN) in ("anthropic", "openai", "gemini") else "(CLI agent)":<30}  ║
-║                                                          ║
-║  Connect your glasses app to:                            ║
-║  ws://{local_ip()}:{PORT}/voice                             ║
-╚══════════════════════════════════════════════════════════╝
-""")
-    # Glasses photos arrive as a single large base64-encoded JSON text frame
-    # (a 1-3 MB raw JPEG becomes an even bigger base64 string), so raise
-    # max_size well above the websockets default of 1 MiB to avoid a 1009
-    # close before the frame is fully received.
-    async with websockets.serve(handle_connection, HOST, PORT, max_size=16 * 1024 * 1024):
-        await asyncio.Future()  # run forever
+    validate_listener(HOST, AUTH_TOKEN)
+    print(f"[Bridge] Listening on loopback port {PORT}; use a private WSS endpoint for iPhone access.")
+    try:
+        from websockets.asyncio.server import serve
+    except ImportError:
+        # websockets < 13 uses the original process_request signature.
+        from websockets.legacy.server import serve
+
+        async def authorize_upgrade(path, headers):
+            if not is_authorized(headers, path):
+                return HTTPStatus.UNAUTHORIZED, [], b"Unauthorized\n"
+    else:
+        def authorize_upgrade(connection, request):
+            if not is_authorized(request.headers, request.path):
+                return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+
+    async with serve(handle_connection, HOST, PORT, process_request=authorize_upgrade,
+                     max_size=9 * 1024 * 1024, compression=None):
+        await asyncio.Future()
 
 
 if __name__ == "__main__":
