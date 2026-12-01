@@ -15,6 +15,7 @@ import Speech
 enum HermesSpeechError: LocalizedError {
     case notAuthorized
     case recognizerUnavailable
+    case onDeviceRecognitionUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -22,6 +23,8 @@ enum HermesSpeechError: LocalizedError {
             return "Speech recognition access denied. Enable it in Settings → Privacy & Security → Speech Recognition."
         case .recognizerUnavailable:
             return "Speech recognition is not available on this device."
+        case .onDeviceRecognitionUnavailable:
+            return "On-device speech recognition is not available for this language on this iPhone. Hermes will not send microphone audio to a cloud recognizer."
         }
     }
 }
@@ -130,7 +133,13 @@ final class HermesSpeechRecognizer: NSObject, @unchecked Sendable {
     }
 
     func start() throws {
-        guard let recognizer, recognizer.isAvailable else {
+        guard let recognizer else {
+            throw HermesSpeechError.recognizerUnavailable
+        }
+        guard recognizer.supportsOnDeviceRecognition else {
+            throw HermesSpeechError.onDeviceRecognitionUnavailable
+        }
+        guard recognizer.isAvailable else {
             throw HermesSpeechError.recognizerUnavailable
         }
         let shouldStart = lock.withLockUnchecked { state -> Bool in
@@ -193,9 +202,8 @@ final class HermesSpeechRecognizer: NSObject, @unchecked Sendable {
 
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
-        if recognizer.supportsOnDeviceRecognition {
-            req.requiresOnDeviceRecognition = true
-        }
+        // Every cycle, including restarts, must fail rather than use network recognition.
+        req.requiresOnDeviceRecognition = true
 
         // Publish the request and claim a generation before the task exists:
         // `append` must never see a nil request while a cycle is starting.
