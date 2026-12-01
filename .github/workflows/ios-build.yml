@@ -1,0 +1,81 @@
+name: Build unsigned iPhone app
+
+'on':
+  workflow_dispatch:
+    inputs:
+      upload_unsigned_ipa:
+        description: Store the unsigned IPA as a short-lived artifact (confirm storage budget first)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Standard runners are free for public repositories. Never queue for a private copy.
+    if: ${{ github.event.repository.visibility == 'public' }}
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Inspect Xcode and compile for a physical iPhone
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild -showsdks | grep -E 'iphoneos[0-9]'
+          test ! -e Config/Secrets.xcconfig
+          xcodebuild \
+            -project HermesGlasses.xcodeproj \
+            -scheme HermesGlasses \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/hermes-derived" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= \
+            META_APP_ID=0 CLIENT_TOKEN= ELEVENLABS_API_KEY= ELEVENLABS_VOICE_ID= \
+            build
+
+      - name: Package and verify unsigned IPA
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/hermes-derived/Build/Products/Release-iphoneos/Hermes Glasses.app"
+          test -d "$app"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
+          test -s "$app/$executable"
+          lipo -archs "$app/$executable" | grep -qw arm64
+          xcrun vtool -show-build "$app/$executable" | grep -Eq 'platform[[:space:]]+IOS[[:space:]]*$'
+          test ! -e "$app/embedded.mobileprovision"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :MWDAT:MetaAppID' "$app/Info.plist")" = 0
+          test -z "$(/usr/libexec/PlistBuddy -c 'Print :MWDAT:ClientToken' "$app/Info.plist")"
+          test -z "$(/usr/libexec/PlistBuddy -c 'Print :ElevenLabsAPIKey' "$app/Info.plist")"
+          mkdir -p "$RUNNER_TEMP/hermes-package/Payload" "$RUNNER_TEMP/hermes-artifact"
+          ditto "$app" "$RUNNER_TEMP/hermes-package/Payload/HermesGlasses.app"
+          (
+            cd "$RUNNER_TEMP/hermes-artifact"
+            ditto -c -k --keepParent "$RUNNER_TEMP/hermes-package/Payload" HermesGlasses-unsigned.ipa
+            unzip -tq HermesGlasses-unsigned.ipa
+            shasum -a 256 HermesGlasses-unsigned.ipa > HermesGlasses-unsigned.ipa.sha256
+          )
+          printf '%s\n' 'Compilation only. The IPA requires Apple signing before it can be installed.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned IPA and checksum
+        if: ${{ inputs.upload_unsigned_ipa }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: HermesGlasses-unsigned-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/hermes-artifact/HermesGlasses-unsigned.ipa
+            ${{ runner.temp }}/hermes-artifact/HermesGlasses-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
