@@ -3,6 +3,10 @@ name: Build unsigned iPhone app
 'on':
   workflow_dispatch:
     inputs:
+      keep_private_draft:
+        description: Keep the unsigned IPA in an unpublished owner-only GitHub draft
+        type: boolean
+        default: false
       upload_unsigned_ipa:
         description: Store the unsigned IPA as a short-lived artifact (confirm storage budget first)
         type: boolean
@@ -15,6 +19,8 @@ jobs:
   build:
     # Standard runners are free for public repositories. Never queue for a private copy.
     if: ${{ github.event.repository.visibility == 'public' }}
+    permissions:
+      contents: write
     runs-on: macos-26
     timeout-minutes: 30
     defaults:
@@ -79,3 +85,21 @@ jobs:
           retention-days: 1
           compression-level: 0
 
+
+      - name: Keep the package in an unpublished GitHub draft
+        if: ${{ inputs.keep_private_draft && github.ref == 'refs/heads/wearable-pilot' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="wearable-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          draft_url=$(gh release create "$tag" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title "Private iPhone build $GITHUB_RUN_ID" \
+            --notes "Unsigned owner-only test build. Do not publish." \
+            "$RUNNER_TEMP/hermes-artifact/HermesGlasses-unsigned.ipa" \
+            "$RUNNER_TEMP/hermes-artifact/HermesGlasses-unsigned.ipa.sha256")
+          test -n "$draft_url"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,assets --jq '.isDraft and ((.assets | length) == 2)' | grep -qx true
+          printf 'Owner-only unsigned package: %s\n' "$draft_url" >> "$GITHUB_STEP_SUMMARY"
